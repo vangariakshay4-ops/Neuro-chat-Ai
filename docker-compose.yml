@@ -1,0 +1,49 @@
+services:
+  ollama:
+    image: ollama/ollama
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+    # Note: For GPU support, ensure you have the NVIDIA Container Toolkit installed and configured on your host machine.
+
+  injector:
+    build: .
+    container_name: injector
+    ports:
+      - "5000:5000"
+    depends_on:
+      - ollama
+    restart: unless-stopped
+    environment:
+      - OLLAMA_URL=http://ollama:11434
+    # Optional: mount a local EEG data directory for offline replay
+    # volumes:
+    #   - ./eeg_data:/app/eeg_data
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:latest
+    container_name: open-webui
+    ports:
+      - "3000:8080"
+    environment:
+      - OLLAMA_BASE_URL=http://injector:5000
+    depends_on:
+      - injector
+    volumes:
+      - open-webui:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  ollama:
+  open-webui:
