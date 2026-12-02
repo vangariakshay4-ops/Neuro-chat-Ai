@@ -61,15 +61,17 @@ Web Chat UI     ──>  injector.py (Proxy)  ──>  Prompt Injection  ──>
 
 ### Environment Variables
 
-| Variable | Default | Description |
-|---|---|---|
-| `OLLAMA_URL` | `http://localhost:11434` (local) / `http://ollama:11434` (Docker) | Base URL of the Ollama server |
-| `PORT` | `5000` | Port for the NeuroChat Flask middleware |
+| Variable | Local Default | Ollama Cloud / Vercel | Description |
+|---|---|---|---|
+| `OLLAMA_URL` | `http://localhost:11434` (`http://ollama:11434` in Docker) | `https://ollama.com` | Base URL of the Ollama server (`/v1/chat/completions` is appended automatically) |
+| `OLLAMA_API_KEY` | *(not required locally)* | `<your-ollama-api-key>` | Bearer token read only from the server environment and sent as `Authorization: Bearer <OLLAMA_API_KEY>` |
+| `OLLAMA_MODEL` | `llama3.2:1b` | `gpt-oss:20b-cloud` | Active chat model used by the backend and Web Chat UI |
+| `PORT` | `5000` | *(managed by Vercel)* | Port for the local NeuroChat Flask server |
 
 ### System Requirements
 
-- **Python**: Version 3.10 to 3.13
-- **Ollama**: Local inference engine ([ollama.com](https://ollama.com)) with an installed model (e.g. `llama3.2` or `llama3.2:1b`)
+- **Python**: Version 3.11 to 3.13
+- **Ollama**: Either a local Ollama installation ([ollama.com](https://ollama.com)) with `llama3.2:1b`, or an **Ollama Cloud** account & API key with `gpt-oss:20b-cloud`
 - **Docker** *(Optional)*: Docker Engine & Docker Compose (if deploying via containers)
 - **EEG Hardware** *(Optional)*: Muse 2 headband with BLE streaming (e.g., via `muse-lsl`), or use the built-in simulator
 
@@ -77,7 +79,7 @@ Web Chat UI     ──>  injector.py (Proxy)  ──>  Prompt Injection  ──>
 
 ## 🚀 Installation & Setup
 
-### Option A: Local Python Setup (Recommended for Local Dev)
+### Option A: Local Ollama Setup (Local Development)
 
 1. **Clone the repository:**
    ```bash
@@ -101,12 +103,14 @@ Web Chat UI     ──>  injector.py (Proxy)  ──>  Prompt Injection  ──>
    pip install -r requirements.txt
    ```
 
-4. **Pull an LLM in Ollama:**
+4. **Pull and run the local model in Ollama:**
    ```bash
    ollama pull llama3.2:1b
+   ollama serve
    ```
 
-5. **Start the application:**
+5. **Run NeuroChat locally:**
+   By default (see `.env.example`), local development uses `OLLAMA_URL=http://localhost:11434` and `OLLAMA_MODEL=llama3.2:1b` (no `OLLAMA_API_KEY` required):
    ```bash
    python injector.py
    ```
@@ -116,7 +120,7 @@ Web Chat UI     ──>  injector.py (Proxy)  ──>  Prompt Injection  ──>
 
 ### Option B: Docker Compose Setup
 
-Run the entire stack (Ollama + NeuroChat Middleware + Open WebUI) in isolated containers:
+Run the entire local stack (Ollama + NeuroChat Middleware + Open WebUI) in isolated containers:
 
 1. **Build and start services:**
    ```bash
@@ -135,27 +139,34 @@ Run the entire stack (Ollama + NeuroChat Middleware + Open WebUI) in isolated co
 
 ---
 
-## Deploying to Vercel
+## Deploying to Vercel (with Ollama Cloud)
 
 NeuroChat AI includes `pyproject.toml` (`[tool.vercel] entrypoint = "injector:app"`) and `.python-version` so Vercel can deploy the Flask application directly:
 
 - **Serverless Runtime:** Vercel runs the Flask application (`injector.py`) as a Python serverless function.
-- **External LLM Requirement:** **Ollama and Docker Compose do not run inside Vercel.** Vercel also **cannot** connect to Ollama running only on your laptop's `localhost` (`http://localhost:11434`). A separate, publicly reachable Ollama service is required for real AI chat responses.
-- **Required Environment Variable:** Add `OLLAMA_URL` in Vercel under **Settings → Environment Variables**.
-- **Required Model:** Your public Ollama service must have the `llama3.2:1b` model installed and running (`ollama pull llama3.2:1b`).
+- **External LLM Requirement:** **Ollama and Docker Compose do not run inside Vercel.** Vercel also **cannot** connect to Ollama running only on your laptop's `localhost` (`http://localhost:11434`). Use **Ollama Cloud** (`https://ollama.com`) for production inference.
+- **Required Environment Variables:** Configure `OLLAMA_URL`, `OLLAMA_API_KEY`, and `OLLAMA_MODEL` in Vercel under **Settings → Environment Variables**.
 - **Stateless Memory Behavior:** EEG calibration (`E_min`, `E_max`) and processor state are held in process memory and **may reset between serverless invocations** or cold starts.
-- **Software Demonstration Mode:** Even without a connected Ollama backend or physical EEG headset, the web interface loads cleanly and the **EEG simulator** (`/eeg/simulate` and the Low/Medium/High buttons in the UI) works for software demonstrations.
+- **Software Demonstration Mode:** Even without an Ollama backend or physical EEG headset, the web interface loads cleanly and the **EEG simulator** (`/eeg/simulate` and the Low/Medium/High buttons in the UI) works for software demonstrations.
 
-### How to Add `OLLAMA_URL` in Vercel
+### How to Configure Ollama Cloud in Vercel
 
-1. Open your project (`neuro-chat-ai`) in the **Vercel Dashboard**.
-2. Navigate to **Settings → Environment Variables**.
-3. Add a new variable:
-   - **Key:** `OLLAMA_URL`
-   - **Value:** Your publicly reachable Ollama base URL (e.g., `https://your-public-ollama-server` — **never** `http://localhost:11434`).
-   - **Environments:** Select **Production** (and **Preview** if desired).
+1. Generate an API key in your Ollama Cloud account settings. **Never commit this key to GitHub or put it in code.**
+2. Open your project (`neuro-chat-ai`) in the **Vercel Dashboard**.
+3. Navigate to **Settings → Environment Variables** and add these three variables (for **Production**, and **Preview** if desired):
+   - `OLLAMA_URL` = `https://ollama.com`
+   - `OLLAMA_API_KEY` = `<your-ollama-cloud-api-key>` *(stored encrypted on Vercel only)*
+   - `OLLAMA_MODEL` = `gpt-oss:20b-cloud`
 4. Click **Save**.
-5. Go to **Deployments** and click **Redeploy** on the latest deployment so the updated environment variable takes effect.
+5. Go to **Deployments** and click **Redeploy** on the latest deployment so the new environment variables take effect.
+
+> **Testing Ollama Cloud Locally with Environment Variables Only:**
+> ```powershell
+> $env:OLLAMA_URL="https://ollama.com"
+> $env:OLLAMA_API_KEY="<your-ollama-cloud-api-key>"
+> $env:OLLAMA_MODEL="gpt-oss:20b-cloud"
+> python injector.py
+> ```
 
 ---
 

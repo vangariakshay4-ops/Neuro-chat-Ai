@@ -52,57 +52,122 @@ def _is_localhost_url(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
 
 
+def _is_cloud_ollama_url(url: str) -> bool:
+    """Return True if the URL targets Ollama Cloud (ollama.com)."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "ollama.com" or host.endswith(".ollama.com")
+
+
+def _normalize_ollama_url(raw_url: str) -> str:
+    """Normalize OLLAMA_URL so endpoints append cleanly (e.g. /v1/chat/completions)."""
+    cleaned = raw_url.strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    return cleaned
+
+
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
-OLLAMA_URL = (
-    os.environ.get("OLLAMA_URL", "" if _is_vercel_env() else DEFAULT_OLLAMA_URL)
-    .strip()
-    .rstrip("/")
-)
 DEFAULT_MODEL = "llama3.2:1b"
+OLLAMA_URL = (
+    _normalize_ollama_url(
+        os.environ.get("OLLAMA_URL", "" if _is_vercel_env() else DEFAULT_OLLAMA_URL)
+    )
+)
 OLLAMA_CONNECT_TIMEOUT_SEC = 5.0
 OLLAMA_READ_TIMEOUT_SEC = float(os.environ.get("OLLAMA_TIMEOUT_SEC", "55"))
-OLLAMA_HEALTH_TIMEOUT_SEC = 2.0
-
-OLLAMA_UNAVAILABLE_MSG = (
-    "Ollama is unavailable. Configure OLLAMA_URL and make sure the llama3.2:1b model is running."
-)
-VERCEL_OLLAMA_NOT_CONFIGURED_MSG = (
-    "Ollama is unavailable. Configure OLLAMA_URL in Vercel (Settings -> Environment Variables) "
-    "to a publicly reachable Ollama server running llama3.2:1b. "
-    "Vercel cannot connect to Ollama running on localhost."
-)
+OLLAMA_HEALTH_TIMEOUT_SEC = 3.0
 
 
-def _get_ollama_url() -> Optional[str]:
+def _get_ollama_config():
     """
-    Resolve the Ollama base URL from OLLAMA_URL or the local default.
+    Resolve (base_url, model, api_key, missing_vars) from server environment.
 
-    In Vercel production/preview environments, localhost URLs and implicit
-    localhost fallbacks are disabled because Vercel cannot reach a laptop's
-    local Ollama instance.
+    Never caches or exposes OLLAMA_API_KEY outside upstream request headers.
+    In local development, defaults to http://localhost:11434 and llama3.2:1b.
+    On Vercel or when targeting Ollama Cloud, requires OLLAMA_URL, OLLAMA_MODEL,
+    and OLLAMA_API_KEY.
     """
-    env_val = os.environ.get("OLLAMA_URL")
-    candidate = env_val.strip().rstrip("/") if env_val is not None and env_val.strip() else ""
+    raw_url = os.environ.get("OLLAMA_URL")
+    if raw_url is not None:
+        base_url = _normalize_ollama_url(raw_url) if raw_url.strip() else None
+    else:
+        if _is_vercel_env():
+            base_url = (
+                OLLAMA_URL
+                if OLLAMA_URL and not _is_localhost_url(OLLAMA_URL)
+                else None
+            )
+        else:
+            base_url = OLLAMA_URL or DEFAULT_OLLAMA_URL
 
-    if _is_vercel_env():
-        if not candidate and OLLAMA_URL and not _is_localhost_url(OLLAMA_URL):
-            candidate = OLLAMA_URL
-        if not candidate or _is_localhost_url(candidate):
-            return None
-        return candidate
+    if _is_vercel_env() and base_url and _is_localhost_url(base_url):
+        base_url = None
 
-    if candidate:
-        return candidate
-    return OLLAMA_URL or DEFAULT_OLLAMA_URL
+    is_cloud = bool(base_url and _is_cloud_ollama_url(base_url))
+    requires_explicit_cloud_config = _is_vercel_env() or is_cloud
+
+    raw_model = os.environ.get("OLLAMA_MODEL")
+    if raw_model is not None:
+        model = raw_model.strip() or None
+    elif requires_explicit_cloud_config:
+        model = None
+    else:
+        model = DEFAULT_MODEL
+
+    api_key = os.environ.get("OLLAMA_API_KEY", "").strip()
+
+    missing_vars = []
+    if not base_url:
+        missing_vars.append("OLLAMA_URL")
+    if requires_explicit_cloud_config and not api_key:
+        missing_vars.append("OLLAMA_API_KEY")
+    if not model:
+        missing_vars.append("OLLAMA_MODEL")
+
+    return base_url, model, api_key, missing_vars
 
 
-def _ollama_error_response(message: str = OLLAMA_UNAVAILABLE_MSG, status_code: int = 503):
+def _missing_config_message(missing_vars: list[str]) -> str:
+    """Build a clear, secret-free error message for missing configuration."""
+    joined = ", ".join(missing_vars)
+    return (
+        f"Ollama configuration error: missing {joined}. "
+        "For Ollama Cloud on Vercel, set OLLAMA_URL=https://ollama.com, "
+        "OLLAMA_API_KEY, and OLLAMA_MODEL=gpt-oss:20b-cloud in Environment Variables. "
+        "For local Ollama, use OLLAMA_URL=http://localhost:11434 and OLLAMA_MODEL=llama3.2:1b."
+    )
+
+
+def _ollama_unavailable_message(model: Optional[str]) -> str:
+    """Return a clear error message referencing the active model."""
+    target_model = model or DEFAULT_MODEL
+    return (
+        f"Ollama is unavailable. Configure OLLAMA_URL and make sure the {target_model} model is running."
+    )
+
+
+def _build_upstream_headers(api_key: str) -> dict:
+    """Forward safe request headers and attach Bearer auth if OLLAMA_API_KEY is set."""
+    headers = {
+        k: v for k, v in request.headers
+        if k.lower() not in ("host", "content-length", "authorization")
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _ollama_error_response(message: str, status_code: int = 503):
     """Return a consistent JSON error payload for upstream Ollama failures."""
     return jsonify({"error": message}), status_code
 
 
-def _extract_upstream_error(resp: requests.Response) -> str:
+def _extract_upstream_error(resp: requests.Response, model: Optional[str] = None) -> str:
     """Extract a safe, user-friendly error message from a failed Ollama response."""
+    target_model = model or DEFAULT_MODEL
     try:
         payload = resp.json()
         if isinstance(payload, dict):
@@ -112,11 +177,11 @@ def _extract_upstream_error(resp: requests.Response) -> str:
             if isinstance(err, str) and err.strip():
                 return (
                     f"Ollama returned an error ({resp.status_code}): {err.strip()}. "
-                    "Configure OLLAMA_URL and make sure the llama3.2:1b model is running."
+                    f"Verify OLLAMA_URL, OLLAMA_API_KEY, and confirm model {target_model} is available."
                 )
     except ValueError:
         pass
-    return OLLAMA_UNAVAILABLE_MSG
+    return _ollama_unavailable_message(target_model)
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +514,10 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
     if not isinstance(data, dict):
         return _ollama_error_response("Invalid JSON request body.", status_code=400)
 
+    base_url, configured_model, api_key, missing_vars = _get_ollama_config()
+    if missing_vars:
+        return _ollama_error_response(_missing_config_message(missing_vars), status_code=503)
+
     # ── 1. Snapshot engagement exactly once ──────────────────────────────
     eng = _snapshot_engagement()
     system_content = build_system_prompt(eng)
@@ -464,22 +533,18 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
     # ── 3. Log (skips ### Task: background calls automatically) ──────────
     _log_injection(eng, last_user_msg, system_content)
 
-    # ── 4. Inject system prompt ───────────────────────────────────────────
+    # ── 4. Inject system prompt & configured model ────────────────────────
     messages = [m for m in messages if m.get("role") != "system"]
     messages.insert(0, {"role": "system", "content": system_content})
     payload = dict(data)
     payload["messages"] = messages
+    if not payload.get("model"):
+        payload["model"] = configured_model
 
-    headers = {
-        k: v for k, v in request.headers
-        if k.lower() not in ("host", "content-length")
-    }
+    active_model = payload["model"]
+    headers = _build_upstream_headers(api_key)
 
     stream = bool(payload.get("stream", stream_default))
-    base_url = _get_ollama_url()
-    if base_url is None:
-        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
-
     target_url = f"{base_url}/{ollama_path}"
 
     # ── 5. Forward to Ollama, passing the frozen score in a response header
@@ -494,14 +559,14 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
             )
         except requests.Timeout:
             return _ollama_error_response(
-                "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+                f"Ollama request timed out. Configure OLLAMA_URL and make sure the {active_model} model is running.",
                 status_code=504,
             )
         except requests.RequestException:
-            return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+            return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=503)
 
         if not upstream.ok:
-            msg = _extract_upstream_error(upstream)
+            msg = _extract_upstream_error(upstream, active_model)
             upstream.close()
             return _ollama_error_response(msg, status_code=502)
 
@@ -514,7 +579,7 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
 
         if first_chunk is None:
             upstream.close()
-            return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+            return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=502)
 
         def generate():
             try:
@@ -542,34 +607,34 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
         )
     except requests.Timeout:
         return _ollama_error_response(
-            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            f"Ollama request timed out. Configure OLLAMA_URL and make sure the {active_model} model is running.",
             status_code=504,
         )
     except requests.RequestException:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+        return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=503)
 
     if not resp.ok:
-        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+        return _ollama_error_response(_extract_upstream_error(resp, active_model), status_code=502)
 
     if not resp.content or not resp.content.strip():
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+        return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=502)
 
     try:
         result = resp.json()
     except ValueError:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+        return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=502)
 
     if not isinstance(result, dict):
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+        return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=502)
 
     if result.get("error"):
-        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+        return _ollama_error_response(_extract_upstream_error(resp, active_model), status_code=502)
 
     has_chat_content = bool(
         result.get("choices") or result.get("message") or result.get("response")
     )
     if not has_chat_content:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+        return _ollama_error_response(_ollama_unavailable_message(active_model), status_code=502)
 
     result["eeg_engagement"] = eng
     return jsonify(result), 200
@@ -615,11 +680,12 @@ def api_chat():
 
 @app.route("/v1/models", methods=["GET"])
 def models():
-    base_url = _get_ollama_url()
-    if base_url is None:
-        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
+    base_url, model, api_key, missing_vars = _get_ollama_config()
+    endpoint_missing = [v for v in missing_vars if v in ("OLLAMA_URL", "OLLAMA_API_KEY")]
+    if endpoint_missing:
+        return _ollama_error_response(_missing_config_message(endpoint_missing), status_code=503)
 
-    headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
+    headers = _build_upstream_headers(api_key)
     try:
         resp = requests.get(
             f"{base_url}/v1/models",
@@ -628,18 +694,18 @@ def models():
         )
     except requests.Timeout:
         return _ollama_error_response(
-            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            f"Ollama request timed out. Configure OLLAMA_URL and make sure the {model or DEFAULT_MODEL} model is running.",
             status_code=504,
         )
     except requests.RequestException:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+        return _ollama_error_response(_ollama_unavailable_message(model), status_code=503)
 
     if not resp.ok:
-        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+        return _ollama_error_response(_extract_upstream_error(resp, model), status_code=502)
     try:
         payload = resp.json()
     except ValueError:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+        return _ollama_error_response(_ollama_unavailable_message(model), status_code=502)
     return jsonify(payload)
 
 
@@ -649,11 +715,12 @@ def models():
 
 @app.route("/<path:path>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 def passthrough(path):
-    base_url = _get_ollama_url()
-    if base_url is None:
-        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
+    base_url, model, api_key, missing_vars = _get_ollama_config()
+    endpoint_missing = [v for v in missing_vars if v in ("OLLAMA_URL", "OLLAMA_API_KEY")]
+    if endpoint_missing:
+        return _ollama_error_response(_missing_config_message(endpoint_missing), status_code=503)
 
-    headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
+    headers = _build_upstream_headers(api_key)
     body = request.get_data()
     try:
         resp = requests.request(
@@ -666,13 +733,13 @@ def passthrough(path):
         )
     except requests.Timeout:
         return _ollama_error_response(
-            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            f"Ollama request timed out. Configure OLLAMA_URL and make sure the {model or DEFAULT_MODEL} model is running.",
             status_code=504,
         )
     except requests.RequestException:
-        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+        return _ollama_error_response(_ollama_unavailable_message(model), status_code=503)
 
-    excluded = {"content-encoding", "transfer-encoding", "content-length", "connection"}
+    excluded = {"content-encoding", "transfer-encoding", "content-length", "connection", "set-cookie"}
     fwd_headers = {
         k: v for k, v in resp.headers.items() if k.lower() not in excluded
     }
@@ -697,60 +764,85 @@ def passthrough(path):
 # ---------------------------------------------------------------------------
 
 def _check_ollama_health() -> dict:
-    """Check whether Ollama is reachable without exposing secrets or tracebacks."""
-    base_url = _get_ollama_url()
-    configured = (
-        (base_url is not None)
-        if _is_vercel_env()
-        else bool(os.environ.get("OLLAMA_URL", "").strip())
+    """Check whether Ollama is reachable without exposing URLs, keys, or tracebacks."""
+    base_url, model, api_key, missing_vars = _get_ollama_config()
+    url_configured = bool(base_url) and (
+        bool(os.environ.get("OLLAMA_URL", "").strip()) if not _is_vercel_env() else True
     )
-    if base_url is None:
+    api_key_configured = bool(api_key)
+
+    if missing_vars:
         return {
             "configured": False,
+            "url_configured": bool(base_url),
+            "api_key_configured": api_key_configured,
             "reachable": False,
             "status": "not_configured",
-            "model": DEFAULT_MODEL,
+            "model": model,
             "model_available": False,
-            "message": (
-                "OLLAMA_URL is not configured for Vercel. "
-                "Add OLLAMA_URL in Vercel Settings -> Environment Variables."
-            ),
+            "missing": missing_vars,
+            "message": _missing_config_message(missing_vars),
         }
 
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         resp = requests.get(
             f"{base_url}/api/tags",
+            headers=headers,
             timeout=OLLAMA_HEALTH_TIMEOUT_SEC,
         )
+        if resp.status_code == 404:
+            resp = requests.get(
+                f"{base_url}/v1/models",
+                headers=headers,
+                timeout=OLLAMA_HEALTH_TIMEOUT_SEC,
+            )
         if not resp.ok:
             return {
-                "configured": configured,
+                "configured": True,
+                "url_configured": url_configured,
+                "api_key_configured": api_key_configured,
                 "reachable": False,
                 "status": "unavailable",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "model_available": False,
+                "missing": [],
             }
         data = resp.json() if resp.content else {}
-        models_list = data.get("models", []) if isinstance(data, dict) else []
-        model_names = [m.get("name", "") for m in models_list if isinstance(m, dict)]
+        model_names = []
+        if isinstance(data, dict):
+            if isinstance(data.get("models"), list):
+                model_names = [
+                    m.get("name", "") for m in data["models"] if isinstance(m, dict)
+                ]
+            elif isinstance(data.get("data"), list):
+                model_names = [
+                    m.get("id", "") for m in data["data"] if isinstance(m, dict)
+                ]
         model_available = any(
-            name == DEFAULT_MODEL or name.startswith(f"{DEFAULT_MODEL}:")
+            name == model or name.startswith(f"{model}:")
             for name in model_names
         )
         return {
-            "configured": configured,
+            "configured": True,
+            "url_configured": url_configured,
+            "api_key_configured": api_key_configured,
             "reachable": True,
             "status": "reachable",
-            "model": DEFAULT_MODEL,
+            "model": model,
             "model_available": model_available,
+            "missing": [],
         }
     except (requests.RequestException, ValueError):
         return {
-            "configured": configured,
+            "configured": True,
+            "url_configured": url_configured,
+            "api_key_configured": api_key_configured,
             "reachable": False,
             "status": "unavailable",
-            "model": DEFAULT_MODEL,
+            "model": model,
             "model_available": False,
+            "missing": [],
         }
 
 
@@ -761,6 +853,7 @@ def health():
     return jsonify({
         "status": "ok",
         "app": "running",
+        "model": ollama_info["model"],
         "ollama_reachable": ollama_info["reachable"],
         "ollama": ollama_info,
         "engagement": eng,
@@ -1014,7 +1107,7 @@ INDEX_HTML = """<!DOCTYPE html>
       🧠 <span>NeuroChat</span> AI Tutor
     </div>
     <div class="status-bar">
-      <span>Model: <strong id="modelName">llama3.2:1b</strong></span>
+      <span>Model: <strong id="modelName">{{ display_model }}</strong></span>
       <div id="engBadge" class="badge medium">
         <span class="pulse-dot"></span>
         <span id="badgeText">Engagement: 0.50 (Medium)</span>
@@ -1080,8 +1173,9 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <script>
     let chatHistory = [];
+    let activeModel = {{ active_model | tojson }};
     const OLLAMA_SETUP_MSG =
-      'Ollama is unavailable. Check the OLLAMA_URL environment variable and confirm that llama3.2:1b is installed.';
+      'Ollama is unavailable. Check OLLAMA_URL, OLLAMA_API_KEY, and OLLAMA_MODEL environment variables.';
 
     async function readJsonSafely(res) {
       const rawText = await res.text();
@@ -1101,8 +1195,18 @@ INDEX_HTML = """<!DOCTYPE html>
         if (data && data.engagement) {
           updateUIState(data.engagement);
         }
+        const resolvedModel = (data && (data.model || (data.ollama && data.ollama.model))) || '';
+        if (resolvedModel) {
+          activeModel = resolvedModel;
+          document.getElementById('modelName').textContent = resolvedModel;
+        } else {
+          document.getElementById('modelName').textContent = 'Not configured';
+        }
         if (data && data.ollama && !data.ollama.reachable) {
-          status.textContent = 'Ollama not reachable — configure OLLAMA_URL for chat (simulator active)';
+          status.textContent =
+            data.ollama.status === 'not_configured'
+              ? 'Ollama not configured — set OLLAMA_URL, OLLAMA_API_KEY, and OLLAMA_MODEL (simulator active)'
+              : 'Ollama not reachable — check OLLAMA_URL / OLLAMA_API_KEY (simulator active)';
         }
       } catch (e) {
         console.error(e);
@@ -1187,7 +1291,7 @@ INDEX_HTML = """<!DOCTYPE html>
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
-            model: 'llama3.2:1b',
+            model: activeModel,
             messages: chatHistory,
             stream: false
           })
@@ -1248,7 +1352,12 @@ INDEX_HTML = """<!DOCTYPE html>
 
 @app.route("/", methods=["GET"])
 def index():
-    return render_template_string(INDEX_HTML)
+    _, model, _, _ = _get_ollama_config()
+    return render_template_string(
+        INDEX_HTML,
+        active_model=model or "",
+        display_model=model or "Not configured",
+    )
 
 
 if __name__ == "__main__":
