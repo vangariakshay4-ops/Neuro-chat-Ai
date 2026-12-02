@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 import random
+from typing import Optional
+from urllib.parse import urlparse
 import numpy as np
 
 from flask import Flask, request, jsonify, Response, stream_with_context, render_template_string
@@ -36,10 +38,25 @@ _processor_lock = threading.Lock()
 _last_eeg_feed_time: float = 0.0
 _REAL_EEG_STALE_SEC = 5.0   # treat EEG as stale after 5 s of no data
 
+def _is_vercel_env() -> bool:
+    """Return True when executing inside a Vercel serverless environment."""
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+
+
+def _is_localhost_url(url: str) -> bool:
+    """Return True if the URL targets loopback/localhost."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+
+
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 OLLAMA_URL = (
-    os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).strip().rstrip("/")
-    or DEFAULT_OLLAMA_URL
+    os.environ.get("OLLAMA_URL", "" if _is_vercel_env() else DEFAULT_OLLAMA_URL)
+    .strip()
+    .rstrip("/")
 )
 DEFAULT_MODEL = "llama3.2:1b"
 OLLAMA_CONNECT_TIMEOUT_SEC = 5.0
@@ -49,14 +66,34 @@ OLLAMA_HEALTH_TIMEOUT_SEC = 2.0
 OLLAMA_UNAVAILABLE_MSG = (
     "Ollama is unavailable. Configure OLLAMA_URL and make sure the llama3.2:1b model is running."
 )
+VERCEL_OLLAMA_NOT_CONFIGURED_MSG = (
+    "Ollama is unavailable. Configure OLLAMA_URL in Vercel (Settings -> Environment Variables) "
+    "to a publicly reachable Ollama server running llama3.2:1b. "
+    "Vercel cannot connect to Ollama running on localhost."
+)
 
 
-def _get_ollama_url() -> str:
-    """Resolve the Ollama base URL from environment or module default."""
+def _get_ollama_url() -> Optional[str]:
+    """
+    Resolve the Ollama base URL from OLLAMA_URL or the local default.
+
+    In Vercel production/preview environments, localhost URLs and implicit
+    localhost fallbacks are disabled because Vercel cannot reach a laptop's
+    local Ollama instance.
+    """
     env_val = os.environ.get("OLLAMA_URL")
-    if env_val is not None and env_val.strip():
-        return env_val.strip().rstrip("/")
-    return OLLAMA_URL.strip().rstrip("/") or DEFAULT_OLLAMA_URL
+    candidate = env_val.strip().rstrip("/") if env_val is not None and env_val.strip() else ""
+
+    if _is_vercel_env():
+        if not candidate and OLLAMA_URL and not _is_localhost_url(OLLAMA_URL):
+            candidate = OLLAMA_URL
+        if not candidate or _is_localhost_url(candidate):
+            return None
+        return candidate
+
+    if candidate:
+        return candidate
+    return OLLAMA_URL or DEFAULT_OLLAMA_URL
 
 
 def _ollama_error_response(message: str = OLLAMA_UNAVAILABLE_MSG, status_code: int = 503):
@@ -439,7 +476,11 @@ def _handle_chat(data, ollama_path: str, stream_default: bool,
     }
 
     stream = bool(payload.get("stream", stream_default))
-    target_url = f"{_get_ollama_url()}/{ollama_path}"
+    base_url = _get_ollama_url()
+    if base_url is None:
+        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
+
+    target_url = f"{base_url}/{ollama_path}"
 
     # ── 5. Forward to Ollama, passing the frozen score in a response header
     if stream:
@@ -574,10 +615,14 @@ def api_chat():
 
 @app.route("/v1/models", methods=["GET"])
 def models():
+    base_url = _get_ollama_url()
+    if base_url is None:
+        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
+
     headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
     try:
         resp = requests.get(
-            f"{_get_ollama_url()}/v1/models",
+            f"{base_url}/v1/models",
             headers=headers,
             timeout=(OLLAMA_CONNECT_TIMEOUT_SEC, 10.0),
         )
@@ -604,12 +649,16 @@ def models():
 
 @app.route("/<path:path>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 def passthrough(path):
+    base_url = _get_ollama_url()
+    if base_url is None:
+        return _ollama_error_response(VERCEL_OLLAMA_NOT_CONFIGURED_MSG, status_code=503)
+
     headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
     body = request.get_data()
     try:
         resp = requests.request(
             request.method,
-            f"{_get_ollama_url()}/{path}",
+            f"{base_url}/{path}",
             headers=headers,
             data=body,
             stream=True,
@@ -650,7 +699,24 @@ def passthrough(path):
 def _check_ollama_health() -> dict:
     """Check whether Ollama is reachable without exposing secrets or tracebacks."""
     base_url = _get_ollama_url()
-    configured = bool(os.environ.get("OLLAMA_URL", "").strip())
+    configured = (
+        (base_url is not None)
+        if _is_vercel_env()
+        else bool(os.environ.get("OLLAMA_URL", "").strip())
+    )
+    if base_url is None:
+        return {
+            "configured": False,
+            "reachable": False,
+            "status": "not_configured",
+            "model": DEFAULT_MODEL,
+            "model_available": False,
+            "message": (
+                "OLLAMA_URL is not configured for Vercel. "
+                "Add OLLAMA_URL in Vercel Settings -> Environment Variables."
+            ),
+        }
+
     try:
         resp = requests.get(
             f"{base_url}/api/tags",

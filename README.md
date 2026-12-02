@@ -140,11 +140,22 @@ Run the entire stack (Ollama + NeuroChat Middleware + Open WebUI) in isolated co
 NeuroChat AI includes `pyproject.toml` (`[tool.vercel] entrypoint = "injector:app"`) and `.python-version` so Vercel can deploy the Flask application directly:
 
 - **Serverless Runtime:** Vercel runs the Flask application (`injector.py`) as a Python serverless function.
-- **External LLM Requirement:** **Ollama and Docker Compose do not run inside Vercel.** A separate, publicly reachable Ollama service is required for real AI chat responses.
-- **Required Environment Variable:** In your Vercel project settings (**Settings → Environment Variables**), add `OLLAMA_URL` pointing to your reachable Ollama instance.
-- **Required Model:** Your Ollama service must have the `llama3.2:1b` model installed and running (`ollama pull llama3.2:1b`).
+- **External LLM Requirement:** **Ollama and Docker Compose do not run inside Vercel.** Vercel also **cannot** connect to Ollama running only on your laptop's `localhost` (`http://localhost:11434`). A separate, publicly reachable Ollama service is required for real AI chat responses.
+- **Required Environment Variable:** Add `OLLAMA_URL` in Vercel under **Settings → Environment Variables**.
+- **Required Model:** Your public Ollama service must have the `llama3.2:1b` model installed and running (`ollama pull llama3.2:1b`).
 - **Stateless Memory Behavior:** EEG calibration (`E_min`, `E_max`) and processor state are held in process memory and **may reset between serverless invocations** or cold starts.
 - **Software Demonstration Mode:** Even without a connected Ollama backend or physical EEG headset, the web interface loads cleanly and the **EEG simulator** (`/eeg/simulate` and the Low/Medium/High buttons in the UI) works for software demonstrations.
+
+### How to Add `OLLAMA_URL` in Vercel
+
+1. Open your project (`neuro-chat-ai`) in the **Vercel Dashboard**.
+2. Navigate to **Settings → Environment Variables**.
+3. Add a new variable:
+   - **Key:** `OLLAMA_URL`
+   - **Value:** Your publicly reachable Ollama base URL (e.g., `https://your-public-ollama-server` — **never** `http://localhost:11434`).
+   - **Environments:** Select **Production** (and **Preview** if desired).
+4. Click **Save**.
+5. Go to **Deployments** and click **Redeploy** on the latest deployment so the updated environment variable takes effect.
 
 ---
 
