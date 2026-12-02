@@ -1,0 +1,15 @@
+[project]
+name = "neurochat-ai"
+version = "0.1.0"
+description = "NeuroChat AI is an EEG-powered conversational AI project for processing brain-signal data and enabling intelligent chat interactions."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "flask>=3.0",
+    "requests>=2.31",
+    "numpy>=1.26",
+    "scipy>=1.12",
+]
+
+[tool.vercel]
+entrypoint = "injector:app"

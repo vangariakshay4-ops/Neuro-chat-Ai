@@ -49,6 +49,9 @@ Web Chat UI     ──>  injector.py (Proxy)  ──>  Prompt Injection  ──>
 | `docker-compose.yml` | Multi-container Docker configuration orchestrating Ollama, the NeuroChat injector middleware, and Open WebUI. |
 | `Dockerfile` | Container specification for packaging the Python middleware environment with system BLAS/SciPy dependencies. |
 | `requirements.txt` | Python library dependencies (`flask`, `requests`, `numpy`, `scipy`). |
+| `pyproject.toml` | Project metadata and Vercel Flask entrypoint (`injector:app`). |
+| `.python-version` | Python version pin (`3.12`) for Vercel deployment. |
+| `.env.example` | Sample environment variable template (`OLLAMA_URL`). |
 | `.gitignore` | Project-specific Git ignore rules for Python virtual environments, caches, and local configurations. |
 | `LICENSE` | MIT Open-Source License. |
 
@@ -129,6 +132,19 @@ Run the entire stack (Ollama + NeuroChat Middleware + Open WebUI) in isolated co
    ```bash
    docker exec -it ollama ollama pull llama3.2
    ```
+
+---
+
+## Deploying to Vercel
+
+NeuroChat AI includes `pyproject.toml` (`[tool.vercel] entrypoint = "injector:app"`) and `.python-version` so Vercel can deploy the Flask application directly:
+
+- **Serverless Runtime:** Vercel runs the Flask application (`injector.py`) as a Python serverless function.
+- **External LLM Requirement:** **Ollama and Docker Compose do not run inside Vercel.** A separate, publicly reachable Ollama service is required for real AI chat responses.
+- **Required Environment Variable:** In your Vercel project settings (**Settings → Environment Variables**), add `OLLAMA_URL` pointing to your reachable Ollama instance.
+- **Required Model:** Your Ollama service must have the `llama3.2:1b` model installed and running (`ollama pull llama3.2:1b`).
+- **Stateless Memory Behavior:** EEG calibration (`E_min`, `E_max`) and processor state are held in process memory and **may reset between serverless invocations** or cold starts.
+- **Software Demonstration Mode:** Even without a connected Ollama backend or physical EEG headset, the web interface loads cleanly and the **EEG simulator** (`/eeg/simulate` and the Low/Medium/High buttons in the UI) works for software demonstrations.
 
 ---
 

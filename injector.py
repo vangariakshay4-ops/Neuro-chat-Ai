@@ -36,7 +36,50 @@ _processor_lock = threading.Lock()
 _last_eeg_feed_time: float = 0.0
 _REAL_EEG_STALE_SEC = 5.0   # treat EEG as stale after 5 s of no data
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = (
+    os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    or DEFAULT_OLLAMA_URL
+)
+DEFAULT_MODEL = "llama3.2:1b"
+OLLAMA_CONNECT_TIMEOUT_SEC = 5.0
+OLLAMA_READ_TIMEOUT_SEC = float(os.environ.get("OLLAMA_TIMEOUT_SEC", "55"))
+OLLAMA_HEALTH_TIMEOUT_SEC = 2.0
+
+OLLAMA_UNAVAILABLE_MSG = (
+    "Ollama is unavailable. Configure OLLAMA_URL and make sure the llama3.2:1b model is running."
+)
+
+
+def _get_ollama_url() -> str:
+    """Resolve the Ollama base URL from environment or module default."""
+    env_val = os.environ.get("OLLAMA_URL")
+    if env_val is not None and env_val.strip():
+        return env_val.strip().rstrip("/")
+    return OLLAMA_URL.strip().rstrip("/") or DEFAULT_OLLAMA_URL
+
+
+def _ollama_error_response(message: str = OLLAMA_UNAVAILABLE_MSG, status_code: int = 503):
+    """Return a consistent JSON error payload for upstream Ollama failures."""
+    return jsonify({"error": message}), status_code
+
+
+def _extract_upstream_error(resp: requests.Response) -> str:
+    """Extract a safe, user-friendly error message from a failed Ollama response."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                err = err.get("message") or str(err)
+            if isinstance(err, str) and err.strip():
+                return (
+                    f"Ollama returned an error ({resp.status_code}): {err.strip()}. "
+                    "Configure OLLAMA_URL and make sure the llama3.2:1b model is running."
+                )
+    except ValueError:
+        pass
+    return OLLAMA_UNAVAILABLE_MSG
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +200,9 @@ def eeg_feed():
       { "samples": [0.1, -0.2, 0.05, ...] }
     """
     global _last_eeg_feed_time
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON body"}), 400
     samples = data.get("samples")
     if samples is None:
         return jsonify({"error": "Missing 'samples' field"}), 400
@@ -194,7 +239,7 @@ def eeg_calibrate_start():
     Start a calibration phase.
     JSON: { "phase": "relax" }  or  { "phase": "task" }
     """
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     phase = data.get("phase")
     if phase not in ("relax", "task"):
         return jsonify({"error": "phase must be 'relax' or 'task'"}), 400
@@ -236,8 +281,11 @@ def eeg_simulate():
     JSON: { "seconds": 30, "engagement_level": "high" }
          engagement_level: "low" | "medium" | "high"
     """
-    data = request.json or {}
-    seconds = int(data.get("seconds", 10))
+    data = request.get_json(silent=True) or {}
+    try:
+        seconds = max(1, min(120, int(data.get("seconds", 10))))
+    except (TypeError, ValueError):
+        return jsonify({"error": "seconds must be an integer"}), 400
     level = data.get("engagement_level", "medium")
 
     rng = np.random.default_rng()
@@ -352,7 +400,7 @@ def _log_injection(eng: dict, user_message: str, system_prompt: str):
     print(f"{bar}\n", flush=True)
 
 
-def _handle_chat(data: dict, ollama_path: str, stream_default: bool,
+def _handle_chat(data, ollama_path: str, stream_default: bool,
                  stream_content_type: str):
     """
     Shared logic for both /v1/chat/completions and /api/chat.
@@ -361,13 +409,19 @@ def _handle_chat(data: dict, ollama_path: str, stream_default: bool,
     frozen score for the system prompt, logging, and response headers.
     No second call to get_engagement() anywhere in the request lifecycle.
     """
+    if not isinstance(data, dict):
+        return _ollama_error_response("Invalid JSON request body.", status_code=400)
+
     # ── 1. Snapshot engagement exactly once ──────────────────────────────
     eng = _snapshot_engagement()
     system_content = build_system_prompt(eng)
 
     # ── 2. Extract user message for logging ──────────────────────────────
-    messages = data.get("messages", [])
-    user_msgs = [m["content"] for m in messages if m.get("role") == "user"]
+    raw_messages = data.get("messages", [])
+    if not isinstance(raw_messages, list):
+        return _ollama_error_response("'messages' must be a list.", status_code=400)
+    messages = [m for m in raw_messages if isinstance(m, dict)]
+    user_msgs = [str(m.get("content", "")) for m in messages if m.get("role") == "user"]
     last_user_msg = user_msgs[-1] if user_msgs else "(no user message)"
 
     # ── 3. Log (skips ### Task: background calls automatically) ──────────
@@ -376,24 +430,61 @@ def _handle_chat(data: dict, ollama_path: str, stream_default: bool,
     # ── 4. Inject system prompt ───────────────────────────────────────────
     messages = [m for m in messages if m.get("role") != "system"]
     messages.insert(0, {"role": "system", "content": system_content})
-    data["messages"] = messages
+    payload = dict(data)
+    payload["messages"] = messages
 
     headers = {
         k: v for k, v in request.headers
         if k.lower() not in ("host", "content-length")
     }
 
-    stream = data.get("stream", stream_default)
+    stream = bool(payload.get("stream", stream_default))
+    target_url = f"{_get_ollama_url()}/{ollama_path}"
 
     # ── 5. Forward to Ollama, passing the frozen score in a response header
     if stream:
+        try:
+            upstream = requests.post(
+                target_url,
+                json=payload,
+                headers=headers,
+                stream=True,
+                timeout=(OLLAMA_CONNECT_TIMEOUT_SEC, OLLAMA_READ_TIMEOUT_SEC),
+            )
+        except requests.Timeout:
+            return _ollama_error_response(
+                "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+                status_code=504,
+            )
+        except requests.RequestException:
+            return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+
+        if not upstream.ok:
+            msg = _extract_upstream_error(upstream)
+            upstream.close()
+            return _ollama_error_response(msg, status_code=502)
+
+        chunk_iter = upstream.iter_content(chunk_size=None)
+        first_chunk = None
+        for chunk in chunk_iter:
+            if chunk:
+                first_chunk = chunk
+                break
+
+        if first_chunk is None:
+            upstream.close()
+            return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+
         def generate():
-            with requests.post(
-                f"{OLLAMA_URL}/{ollama_path}",
-                json=data, headers=headers, stream=True
-            ) as r:
-                for chunk in r.iter_content(chunk_size=None):
-                    yield chunk
+            try:
+                yield first_chunk
+                for chunk in chunk_iter:
+                    if chunk:
+                        yield chunk
+            except requests.RequestException:
+                pass
+            finally:
+                upstream.close()
 
         return Response(
             stream_with_context(generate()),
@@ -401,16 +492,46 @@ def _handle_chat(data: dict, ollama_path: str, stream_default: bool,
             headers={"X-Engagement-Score": str(eng["engagement_score"])},
         )
 
-    resp = requests.post(f"{OLLAMA_URL}/{ollama_path}", json=data, headers=headers)
+    try:
+        resp = requests.post(
+            target_url,
+            json=payload,
+            headers=headers,
+            timeout=(OLLAMA_CONNECT_TIMEOUT_SEC, OLLAMA_READ_TIMEOUT_SEC),
+        )
+    except requests.Timeout:
+        return _ollama_error_response(
+            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            status_code=504,
+        )
+    except requests.RequestException:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+
+    if not resp.ok:
+        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+
+    if not resp.content or not resp.content.strip():
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+
     try:
         result = resp.json()
-        result["eeg_engagement"] = eng
-        return jsonify(result)
-    except Exception:
-        return Response(
-            resp.content,
-            content_type=resp.headers.get("Content-Type", "application/json"),
-        )
+    except ValueError:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+
+    if not isinstance(result, dict):
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+
+    if result.get("error"):
+        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+
+    has_chat_content = bool(
+        result.get("choices") or result.get("message") or result.get("response")
+    )
+    if not has_chat_content:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+
+    result["eeg_engagement"] = eng
+    return jsonify(result), 200
 
 
 # ---------------------------------------------------------------------------
@@ -419,8 +540,11 @@ def _handle_chat(data: dict, ollama_path: str, stream_default: bool,
 
 @app.route("/v1/chat/completions", methods=["POST"])
 def chat():
+    data = request.get_json(silent=True)
+    if data is None:
+        return _ollama_error_response("Request body must be valid JSON.", status_code=400)
     return _handle_chat(
-        data=request.json or {},
+        data=data,
         ollama_path="v1/chat/completions",
         stream_default=False,
         stream_content_type="text/event-stream",
@@ -433,8 +557,11 @@ def chat():
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
+    data = request.get_json(silent=True)
+    if data is None:
+        return _ollama_error_response("Request body must be valid JSON.", status_code=400)
     return _handle_chat(
-        data=request.json or {},
+        data=data,
         ollama_path="api/chat",
         stream_default=True,
         stream_content_type="application/x-ndjson",
@@ -448,8 +575,27 @@ def api_chat():
 @app.route("/v1/models", methods=["GET"])
 def models():
     headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
-    resp = requests.get(f"{OLLAMA_URL}/v1/models", headers=headers)
-    return jsonify(resp.json())
+    try:
+        resp = requests.get(
+            f"{_get_ollama_url()}/v1/models",
+            headers=headers,
+            timeout=(OLLAMA_CONNECT_TIMEOUT_SEC, 10.0),
+        )
+    except requests.Timeout:
+        return _ollama_error_response(
+            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            status_code=504,
+        )
+    except requests.RequestException:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+
+    if not resp.ok:
+        return _ollama_error_response(_extract_upstream_error(resp), status_code=502)
+    try:
+        payload = resp.json()
+    except ValueError:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=502)
+    return jsonify(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -460,17 +606,40 @@ def models():
 def passthrough(path):
     headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
     body = request.get_data()
-    resp = requests.request(
-        request.method,
-        f"{OLLAMA_URL}/{path}",
-        headers=headers,
-        data=body,
-        stream=True,
-    )
+    try:
+        resp = requests.request(
+            request.method,
+            f"{_get_ollama_url()}/{path}",
+            headers=headers,
+            data=body,
+            stream=True,
+            timeout=(OLLAMA_CONNECT_TIMEOUT_SEC, OLLAMA_READ_TIMEOUT_SEC),
+        )
+    except requests.Timeout:
+        return _ollama_error_response(
+            "Ollama request timed out. Configure OLLAMA_URL and make sure the llama3.2:1b model is running.",
+            status_code=504,
+        )
+    except requests.RequestException:
+        return _ollama_error_response(OLLAMA_UNAVAILABLE_MSG, status_code=503)
+
+    excluded = {"content-encoding", "transfer-encoding", "content-length", "connection"}
+    fwd_headers = {
+        k: v for k, v in resp.headers.items() if k.lower() not in excluded
+    }
+
+    def generate():
+        try:
+            for chunk in resp.iter_content(chunk_size=4096):
+                if chunk:
+                    yield chunk
+        finally:
+            resp.close()
+
     return Response(
-        resp.iter_content(chunk_size=4096),
+        stream_with_context(generate()),
         status=resp.status_code,
-        headers=dict(resp.headers),
+        headers=fwd_headers,
     )
 
 
@@ -478,10 +647,67 @@ def passthrough(path):
 # Health check
 # ---------------------------------------------------------------------------
 
+def _check_ollama_health() -> dict:
+    """Check whether Ollama is reachable without exposing secrets or tracebacks."""
+    base_url = _get_ollama_url()
+    configured = bool(os.environ.get("OLLAMA_URL", "").strip())
+    try:
+        resp = requests.get(
+            f"{base_url}/api/tags",
+            timeout=OLLAMA_HEALTH_TIMEOUT_SEC,
+        )
+        if not resp.ok:
+            return {
+                "configured": configured,
+                "reachable": False,
+                "status": "unavailable",
+                "model": DEFAULT_MODEL,
+                "model_available": False,
+            }
+        data = resp.json() if resp.content else {}
+        models_list = data.get("models", []) if isinstance(data, dict) else []
+        model_names = [m.get("name", "") for m in models_list if isinstance(m, dict)]
+        model_available = any(
+            name == DEFAULT_MODEL or name.startswith(f"{DEFAULT_MODEL}:")
+            for name in model_names
+        )
+        return {
+            "configured": configured,
+            "reachable": True,
+            "status": "reachable",
+            "model": DEFAULT_MODEL,
+            "model_available": model_available,
+        }
+    except (requests.RequestException, ValueError):
+        return {
+            "configured": configured,
+            "reachable": False,
+            "status": "unavailable",
+            "model": DEFAULT_MODEL,
+            "model_available": False,
+        }
+
+
 @app.route("/health", methods=["GET"])
 def health():
     eng = get_engagement()
-    return jsonify({"status": "ok", "engagement": eng})
+    ollama_info = _check_ollama_health()
+    return jsonify({
+        "status": "ok",
+        "app": "running",
+        "ollama_reachable": ollama_info["reachable"],
+        "ollama": ollama_info,
+        "engagement": eng,
+    })
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(err):
+    """Ensure unexpected errors return JSON instead of HTML error pages."""
+    from werkzeug.exceptions import HTTPException
+    if isinstance(err, HTTPException):
+        return jsonify({"error": err.description or "Request error"}), err.code
+    return jsonify({"error": "Internal server error"}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -788,13 +1014,43 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <script>
     let chatHistory = [];
+    const OLLAMA_SETUP_MSG =
+      'Ollama is unavailable. Check the OLLAMA_URL environment variable and confirm that llama3.2:1b is installed.';
+
+    async function readJsonSafely(res) {
+      const rawText = await res.text();
+      if (!rawText) return { data: null, rawText: '' };
+      try {
+        return { data: JSON.parse(rawText), rawText };
+      } catch (e) {
+        return { data: null, rawText };
+      }
+    }
+
+    async function checkHealth() {
+      const status = document.getElementById('simStatus');
+      try {
+        const res = await fetch('/health');
+        const { data } = await readJsonSafely(res);
+        if (data && data.engagement) {
+          updateUIState(data.engagement);
+        }
+        if (data && data.ollama && !data.ollama.reachable) {
+          status.textContent = 'Ollama not reachable — configure OLLAMA_URL for chat (simulator active)';
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
 
     async function pollState() {
       try {
         const res = await fetch('/eeg/state');
         if (!res.ok) return;
-        const data = await res.json();
-        updateUIState(data);
+        const { data } = await readJsonSafely(res);
+        if (data && typeof data.engagement_score === 'number') {
+          updateUIState(data);
+        }
       } catch (e) {
         console.error(e);
       }
@@ -814,8 +1070,8 @@ INDEX_HTML = """<!DOCTYPE html>
       document.getElementById('valCalib').textContent = data.is_calibrated ? 'Yes' : 'No';
     }
 
-    setInterval(pollState, 2000);
-    pollState();
+    setInterval(pollState, 5000);
+    checkHealth();
 
     async function simulate(level) {
       const status = document.getElementById('simStatus');
@@ -826,11 +1082,14 @@ INDEX_HTML = """<!DOCTYPE html>
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({seconds: 30, engagement_level: level})
         });
-        const d = await res.json();
+        const { data } = await readJsonSafely(res);
+        if (!res.ok || !data || !data.ok) {
+          throw new Error((data && data.error) || 'Simulation request failed.');
+        }
         status.textContent = `Active: ${level.toUpperCase()} engagement signal injected!`;
         pollState();
       } catch (e) {
-        status.textContent = 'Simulation failed: ' + e;
+        status.textContent = 'Simulation failed: ' + (e.message || e);
       }
     }
 
@@ -867,11 +1126,24 @@ INDEX_HTML = """<!DOCTYPE html>
             stream: false
           })
         });
-        const data = await res.json();
-        const reply = data.choices && data.choices[0] && data.choices[0].message
-          ? data.choices[0].message.content
-          : 'Error generating response';
-        
+        const { data } = await readJsonSafely(res);
+        if (!data || typeof data !== 'object') {
+          throw new Error(OLLAMA_SETUP_MSG);
+        }
+        if (!res.ok || data.error) {
+          throw new Error(data.error || OLLAMA_SETUP_MSG);
+        }
+
+        const reply =
+          data.choices &&
+          data.choices[0] &&
+          data.choices[0].message &&
+          data.choices[0].message.content;
+
+        if (!reply) {
+          throw new Error(OLLAMA_SETUP_MSG);
+        }
+
         assistantDiv.textContent = reply;
         chatHistory.push({ role: 'assistant', content: reply });
 
@@ -894,7 +1166,8 @@ INDEX_HTML = """<!DOCTYPE html>
           document.getElementById('promptView').textContent = promptNote;
         }
       } catch (err) {
-        assistantDiv.textContent = 'Error: ' + err.message;
+        chatHistory.pop();
+        assistantDiv.textContent = err && err.message ? err.message : OLLAMA_SETUP_MSG;
       } finally {
         input.disabled = false;
         document.getElementById('sendBtn').disabled = false;
@@ -913,4 +1186,5 @@ def index():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, threaded=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, threaded=True)
